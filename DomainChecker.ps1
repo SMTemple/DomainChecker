@@ -603,3 +603,291 @@ function global:sd {
     param([int]$Number)
     Show-Details $Number
 }
+
+# ============================================================
+# SHOW ALL DNS RECORDS
+# ============================================================
+function global:Show-AllDns {
+    param([int]$Number)
+    
+    $domainResult = $global:DomainResults | Where-Object { $_.Index -eq $Number }
+    if (-not $domainResult) {
+        Write-Host "Domain #$Number not found in results." -ForegroundColor Red
+        return
+    }
+    
+    $domain = $domainResult.Domain
+    
+    Write-Host ""
+    Write-Host "=== All DNS Records for $domain ===" -ForegroundColor Yellow
+    Write-Host ""
+    
+    # Record types to query
+    $recordTypes = @("A", "AAAA", "CNAME", "MX", "NS", "SOA", "TXT", "CAA", "SRV")
+    
+    foreach ($type in $recordTypes) {
+        $records = $null
+        try {
+            $records = Resolve-DnsName -Name $domain -Type $type -ErrorAction SilentlyContinue 2>$null
+        } catch {
+            # Silently continue
+        }
+        
+        # Filter to only the requested record type (Resolve-DnsName can return additional records)
+        $filtered = if ($records) {
+            $records | Where-Object { $_.QueryType -eq $type -or $_.Type -eq $type }
+        } else {
+            $null
+        }
+        
+        if (-not $filtered -or @($filtered).Count -eq 0) {
+            Write-Host "$type" -ForegroundColor DarkGray -NoNewline
+            Write-Host "  (none)" -ForegroundColor DarkGray
+            continue
+        }
+        
+        $first = $true
+        foreach ($record in @($filtered)) {
+            $ttlDisplay = ""
+            if ($record.PSObject.Properties['TTL'] -and $null -ne $record.TTL) {
+                $ttlDisplay = "  TTL: $(Format-Ttl $record.TTL)"
+            }
+            
+            if ($first) {
+                Write-Host "$type" -ForegroundColor Green -NoNewline
+                Write-Host "  " -NoNewline
+            } else {
+                Write-Host (" " * ($type.Length)) -NoNewline
+                Write-Host "  " -NoNewline
+            }
+            
+            switch ($type) {
+                "A" {
+                    Write-Host $record.IPAddress -ForegroundColor Yellow -NoNewline
+                    Write-Host $ttlDisplay -ForegroundColor DarkGray
+                }
+                "AAAA" {
+                    Write-Host $record.IPAddress -ForegroundColor Yellow -NoNewline
+                    Write-Host $ttlDisplay -ForegroundColor DarkGray
+                }
+                "CNAME" {
+                    Write-Host $record.NameHost -ForegroundColor DarkCyan -NoNewline
+                    Write-Host $ttlDisplay -ForegroundColor DarkGray
+                }
+                "MX" {
+                    Write-Host "($($record.Preference)) " -ForegroundColor DarkGray -NoNewline
+                    Write-Host $record.NameExchange -ForegroundColor Cyan -NoNewline
+                    Write-Host $ttlDisplay -ForegroundColor DarkGray
+                }
+                "NS" {
+                    Write-Host $record.NameHost -ForegroundColor White -NoNewline
+                    Write-Host $ttlDisplay -ForegroundColor DarkGray
+                }
+                "SOA" {
+                    Write-Host "Primary: " -ForegroundColor DarkGray -NoNewline
+                    Write-Host $record.PrimaryServer -ForegroundColor White
+                    Write-Host (" " * ($type.Length + 2)) -NoNewline
+                    Write-Host "Admin: " -ForegroundColor DarkGray -NoNewline
+                    Write-Host $record.NameAdministrator -ForegroundColor White
+                    Write-Host (" " * ($type.Length + 2)) -NoNewline
+                    Write-Host "Serial: " -ForegroundColor DarkGray -NoNewline
+                    Write-Host $record.SerialNumber -ForegroundColor White -NoNewline
+                    Write-Host "  Refresh: " -ForegroundColor DarkGray -NoNewline
+                    Write-Host (Format-Ttl $record.TimeToZoneRefresh) -ForegroundColor White -NoNewline
+                    Write-Host "  Retry: " -ForegroundColor DarkGray -NoNewline
+                    Write-Host (Format-Ttl $record.TimeToZoneFailureRetry) -ForegroundColor White -NoNewline
+                    Write-Host "  Expire: " -ForegroundColor DarkGray -NoNewline
+                    Write-Host (Format-Ttl $record.TimeToExpiration) -ForegroundColor White
+                    Write-Host (" " * ($type.Length + 2)) -NoNewline
+                    Write-Host "Default TTL: " -ForegroundColor DarkGray -NoNewline
+                    Write-Host (Format-Ttl $record.DefaultTTL) -ForegroundColor White -NoNewline
+                    Write-Host $ttlDisplay -ForegroundColor DarkGray
+                }
+                "TXT" {
+                    $txtValue = $record.Strings -join ""
+                    # Colorize known record types
+                    if ($txtValue -like "v=spf1*") {
+                        Write-Host "[SPF] " -ForegroundColor Green -NoNewline
+                        Write-Host $txtValue -ForegroundColor DarkGray -NoNewline
+                    } elseif ($txtValue -like "v=DMARC1*" -or $txtValue -like "v=dmarc1*") {
+                        Write-Host "[DMARC] " -ForegroundColor Green -NoNewline
+                        Write-Host $txtValue -ForegroundColor DarkGray -NoNewline
+                    } elseif ($txtValue -like "google-site-verification=*") {
+                        Write-Host "[Google Verify] " -ForegroundColor Magenta -NoNewline
+                        Write-Host $txtValue -ForegroundColor DarkGray -NoNewline
+                    } elseif ($txtValue -like "MS=*") {
+                        Write-Host "[Microsoft Verify] " -ForegroundColor Magenta -NoNewline
+                        Write-Host $txtValue -ForegroundColor DarkGray -NoNewline
+                    } elseif ($txtValue -like "facebook-domain-verification=*") {
+                        Write-Host "[Facebook Verify] " -ForegroundColor Magenta -NoNewline
+                        Write-Host $txtValue -ForegroundColor DarkGray -NoNewline
+                    } elseif ($txtValue -like "apple-domain-verification=*") {
+                        Write-Host "[Apple Verify] " -ForegroundColor Magenta -NoNewline
+                        Write-Host $txtValue -ForegroundColor DarkGray -NoNewline
+                    } elseif ($txtValue -like "atlassian-domain-verification=*") {
+                        Write-Host "[Atlassian Verify] " -ForegroundColor Magenta -NoNewline
+                        Write-Host $txtValue -ForegroundColor DarkGray -NoNewline
+                    } elseif ($txtValue -like "docusign=*") {
+                        Write-Host "[DocuSign Verify] " -ForegroundColor Magenta -NoNewline
+                        Write-Host $txtValue -ForegroundColor DarkGray -NoNewline
+                    } elseif ($txtValue -like "_globalsign-domain-verification=*") {
+                        Write-Host "[GlobalSign Verify] " -ForegroundColor Magenta -NoNewline
+                        Write-Host $txtValue -ForegroundColor DarkGray -NoNewline
+                    } else {
+                        Write-Host $txtValue -ForegroundColor DarkGray -NoNewline
+                    }
+                    Write-Host $ttlDisplay -ForegroundColor DarkGray
+                }
+                "CAA" {
+                    Write-Host "$($record.Flag) " -ForegroundColor DarkGray -NoNewline
+                    Write-Host "$($record.Tag) " -ForegroundColor White -NoNewline
+                    Write-Host "`"$($record.Value)`"" -ForegroundColor Cyan -NoNewline
+                    Write-Host $ttlDisplay -ForegroundColor DarkGray
+                }
+                "SRV" {
+                    Write-Host "Priority: $($record.Priority) " -ForegroundColor DarkGray -NoNewline
+                    Write-Host "Weight: $($record.Weight) " -ForegroundColor DarkGray -NoNewline
+                    Write-Host "Port: $($record.Port) " -ForegroundColor DarkGray -NoNewline
+                    Write-Host $record.NameTarget -ForegroundColor Cyan -NoNewline
+                    Write-Host $ttlDisplay -ForegroundColor DarkGray
+                }
+                default {
+                    Write-Host ($record | Out-String).Trim() -ForegroundColor DarkGray
+                }
+            }
+            
+            $first = $false
+        }
+    }
+    
+    # --- DMARC (special subdomain: _dmarc.) ---
+    Write-Host ""
+    Write-Host "--- Additional Subzone Records ---" -ForegroundColor Cyan
+    Write-Host ""
+    
+    # DMARC
+    $dmarcRecords = $null
+    try {
+        $dmarcRecords = Resolve-DnsName -Name "_dmarc.$domain" -Type TXT -ErrorAction SilentlyContinue 2>$null |
+            Where-Object { $_.Type -eq "TXT" -or $_.QueryType -eq "TXT" }
+    } catch {}
+    
+    if ($dmarcRecords -and @($dmarcRecords).Count -gt 0) {
+        foreach ($record in @($dmarcRecords)) {
+            $txtValue = $record.Strings -join ""
+            $ttlDisplay = ""
+            if ($record.PSObject.Properties['TTL'] -and $null -ne $record.TTL) {
+                $ttlDisplay = "  TTL: $(Format-Ttl $record.TTL)"
+            }
+            Write-Host "_dmarc" -ForegroundColor Green -NoNewline
+            Write-Host "  [DMARC] " -ForegroundColor Green -NoNewline
+            Write-Host $txtValue -ForegroundColor DarkGray -NoNewline
+            Write-Host $ttlDisplay -ForegroundColor DarkGray
+        }
+    } else {
+        Write-Host "_dmarc" -ForegroundColor DarkGray -NoNewline
+        Write-Host "  (none)" -ForegroundColor DarkGray
+    }
+    
+    # DKIM (use the selector we already found, if any)
+    if ($domainResult.Has_Dkim -eq "Yes" -and $domainResult.Dkim_Selector) {
+        $dkimName = "$($domainResult.Dkim_Selector)._domainkey.$domain"
+        $dkimRecords = $null
+        try {
+            $dkimRecords = Resolve-DnsName -Name $dkimName -Type TXT -ErrorAction SilentlyContinue 2>$null
+        } catch {}
+        
+        if ($dkimRecords) {
+            $first = $true
+            foreach ($record in @($dkimRecords)) {
+                $ttlDisplay = ""
+                if ($record.PSObject.Properties['TTL'] -and $null -ne $record.TTL) {
+                    $ttlDisplay = "  TTL: $(Format-Ttl $record.TTL)"
+                }
+                
+                $label = "$($domainResult.Dkim_Selector)._domainkey"
+                if ($first) {
+                    Write-Host $label -ForegroundColor Green -NoNewline
+                    Write-Host "  " -NoNewline
+                } else {
+                    Write-Host (" " * ($label.Length)) -NoNewline
+                    Write-Host "  " -NoNewline
+                }
+                
+                if ($record.Type -eq "CNAME" -or $record.QueryType -eq "CNAME") {
+                    Write-Host "[DKIM CNAME] " -ForegroundColor Green -NoNewline
+                    Write-Host $record.NameHost -ForegroundColor DarkCyan -NoNewline
+                } else {
+                    $txtValue = $record.Strings -join ""
+                    if ($txtValue.Length -gt 100) {
+                        $txtValue = $txtValue.Substring(0, 97) + "..."
+                    }
+                    Write-Host "[DKIM] " -ForegroundColor Green -NoNewline
+                    Write-Host $txtValue -ForegroundColor DarkGray -NoNewline
+                }
+                Write-Host $ttlDisplay -ForegroundColor DarkGray
+                $first = $false
+            }
+        }
+    } else {
+        Write-Host "_domainkey" -ForegroundColor DarkGray -NoNewline
+        Write-Host "  (no DKIM selector found)" -ForegroundColor DarkGray
+    }
+    
+    # CNAME www
+    $wwwRecords = $null
+    try {
+        $wwwRecords = Resolve-DnsName -Name "www.$domain" -Type CNAME -ErrorAction SilentlyContinue 2>$null |
+            Where-Object { $_.Type -eq "CNAME" -or $_.QueryType -eq "CNAME" }
+    } catch {}
+    
+    if ($wwwRecords -and @($wwwRecords).Count -gt 0) {
+        foreach ($record in @($wwwRecords)) {
+            $ttlDisplay = ""
+            if ($record.PSObject.Properties['TTL'] -and $null -ne $record.TTL) {
+                $ttlDisplay = "  TTL: $(Format-Ttl $record.TTL)"
+            }
+            Write-Host "www" -ForegroundColor Green -NoNewline
+            Write-Host "  CNAME -> " -ForegroundColor DarkGray -NoNewline
+            Write-Host $record.NameHost -ForegroundColor DarkCyan -NoNewline
+            Write-Host $ttlDisplay -ForegroundColor DarkGray
+        }
+    } else {
+        Write-Host "www" -ForegroundColor DarkGray -NoNewline
+        Write-Host "  (no CNAME)" -ForegroundColor DarkGray
+    }
+    
+    # Reverse PTR for each A record IP
+    if ($domainResult.A_Records.Count -gt 0 -and $domainResult.A_Records[0] -ne "None") {
+        Write-Host ""
+        Write-Host "--- Reverse DNS (PTR) ---" -ForegroundColor Cyan
+        Write-Host ""
+        
+        foreach ($ip in $domainResult.A_Records) {
+            if ($null -eq $ip -or [string]::IsNullOrWhiteSpace($ip)) { continue }
+            
+            $ptrRecord = $null
+            try {
+                $ptrRecord = Resolve-DnsName -Name $ip.Trim() -Type PTR -ErrorAction SilentlyContinue 2>$null |
+                    Where-Object { $_.Type -eq "PTR" -or $_.QueryType -eq "PTR" }
+            } catch {}
+            
+            Write-Host "$($ip.Trim())" -ForegroundColor Yellow -NoNewline
+            if ($ptrRecord -and @($ptrRecord).Count -gt 0) {
+                $ptrNames = (@($ptrRecord) | ForEach-Object { $_.NameHost }) -join ", "
+                Write-Host "  -> " -ForegroundColor DarkGray -NoNewline
+                Write-Host $ptrNames -ForegroundColor White
+            } else {
+                Write-Host "  (no PTR)" -ForegroundColor DarkGray
+            }
+        }
+    }
+    
+    Write-Host ""
+}
+
+# SHORT ALIAS FUNCTION FOR 'sda'
+function global:sda {
+    param([int]$Number)
+    Show-AllDns $Number
+}
