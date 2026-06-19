@@ -1,10 +1,10 @@
-$script:loadingChars = @('|', '/', '-', '\')
-$script:loadingIndex = 0
-$script:processingLine = 0
-$script:processingColumn = 0
-
-# Create a stopwatch for controlling spinner timing
-$script:stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+# ---------------- Progress bar state ----------------
+$script:progTotal   = 1
+$script:progCurrent = 0
+$script:progDomain  = ''
+$script:progPhase   = ''
+$script:progActive  = $false
+$script:progWidth   = 22
 
 # Helper function to format TTL values in human-readable format
 function Format-Ttl {
@@ -24,16 +24,59 @@ function Format-Ttl {
     }
 }
 
-# Function to update spinner
-function Update-Spinner {
-    if ($script:stopwatch.ElapsedMilliseconds -ge 100) { # Update every 100ms
-        $script:loadingIndex = ($script:loadingIndex + 1) % $script:loadingChars.Count
-        $originalPosition = $host.UI.RawUI.CursorPosition
-        [Console]::SetCursorPosition($script:processingColumn, $script:processingLine)
-        Write-Host -NoNewline $script:loadingChars[$script:loadingIndex] -ForegroundColor Cyan
-        $host.UI.RawUI.CursorPosition = $originalPosition
-        $script:stopwatch.Restart()
-    }
+# Begin a progress run. $Total is the total number of steps across all domains.
+function Start-Progress {
+    param([int]$Total)
+    $script:progTotal   = [Math]::Max(1, $Total)
+    $script:progCurrent = 0
+    $script:progDomain  = ''
+    $script:progPhase   = 'starting'
+    $script:progActive  = $true
+    Set-CursorVisibility $false
+    Write-ProgressBar
+}
+
+# Advance the progress bar by one (or more) steps and update the current domain/phase labels.
+function Step-Progress {
+    param([string]$Domain, [string]$Phase, [int]$Advance = 1)
+    if (-not $script:progActive) { return }
+    if ($Domain) { $script:progDomain = $Domain }
+    if ($Phase)  { $script:progPhase  = $Phase }
+    $script:progCurrent = [Math]::Min($script:progTotal, $script:progCurrent + $Advance)
+    Write-ProgressBar
+}
+
+# Render the single-line in-place progress bar:  Checking <domain>  [=====-----] (62%)  <phase>
+function Write-ProgressBar {
+    if (-not $script:progActive) { return }
+    $pct = [int][Math]::Floor(($script:progCurrent / $script:progTotal) * 100)
+    if ($pct -gt 100) { $pct = 100 }
+    $w = $script:progWidth
+    $filled = [int][Math]::Round(($pct / 100.0) * $w)
+    if ($filled -gt $w) { $filled = $w }
+    if ($filled -lt 0)  { $filled = 0 }
+    $eq  = '=' * $filled
+    $bar = '-' * ($w - $filled)
+
+    Write-Host "`r " -NoNewline
+    Write-Host "Checking " -ForegroundColor DarkGray -NoNewline
+    Write-Host $script:progDomain.PadRight(28) -ForegroundColor White -NoNewline
+    Write-Host "[" -ForegroundColor DarkGray -NoNewline
+    Write-Host $eq -ForegroundColor Green -NoNewline
+    Write-Host $bar -ForegroundColor DarkGray -NoNewline
+    Write-Host "] " -ForegroundColor DarkGray -NoNewline
+    Write-Host ("({0}%)" -f $pct) -ForegroundColor Cyan -NoNewline
+    Write-Host ("  " + $script:progPhase.PadRight(10)) -ForegroundColor DarkGray -NoNewline
+}
+
+# Finish the progress run and clear the progress line.
+function Complete-Progress {
+    if (-not $script:progActive) { return }
+    $script:progActive = $false
+    $width = 80
+    try { $width = [Console]::WindowWidth - 1 } catch { $width = 80 }
+    Write-Host ("`r" + (' ' * $width) + "`r") -NoNewline
+    Set-CursorVisibility $true
 }
 
 # Function to hide/show cursor
@@ -68,6 +111,7 @@ function Write-TableHeaders {
     )
     
     # Output the header
+    Write-Host " " -NoNewline
     Write-ColoredText "Domain".PadRight($domainWidth) "DarkGray"
     Write-ColoredText "Root Domain".PadRight($rootDomainWidth) "DarkGray"
     Write-ColoredText "SPF".PadRight($statusWidth) "DarkGray"
@@ -82,29 +126,7 @@ function Write-TableHeaders {
     Write-Host "Registrar" -ForegroundColor DarkGray
 
     # Output the separator
-    Write-Host ("-" * $totalWidth) -ForegroundColor DarkGray
-}
-
-function Start-Processing {
-    # Set up the processing message
-    Write-Host "`nProcessing domains, please wait    " -NoNewline -ForegroundColor Cyan
-    # Store the position where the spinner should appear
-    $script:processingLine = $host.UI.RawUI.CursorPosition.Y
-    $script:processingColumn = $host.UI.RawUI.CursorPosition.X
-    Write-Host ""
-    Set-CursorVisibility $false
-}
-
-function Stop-Processing {
-    # Stop the stopwatch
-    $script:stopwatch.Stop()
-
-    # Clear the processing message line
-    $currentPosition = $host.UI.RawUI.CursorPosition
-    [Console]::SetCursorPosition(0, $script:processingLine)
-    Write-Host (" " * 50)
-    $host.UI.RawUI.CursorPosition = $currentPosition
-    Set-CursorVisibility $true
+    Write-Host (" " + ("$([char]0x2500)" * $totalWidth)) -ForegroundColor DarkGray
 }
 
 function Write-DomainResult {
@@ -152,8 +174,9 @@ function Write-DomainResult {
         # Registration status (N/A when data not available from WHOIS)
         $regValue = if ($result.Reg_HasData) { "Yes" } else { "N/A" }
         
+        Write-Host " " -NoNewline
         Write-ColoredText $domainValue.PadRight($domainWidth) "White"
-        
+
         # Use DarkGray for "(same)" root domain
         if ($rootDomainValue -eq "(same)") {
             Write-ColoredText $rootDomainValue.PadRight($rootDomainWidth) "DarkGray"
@@ -245,7 +268,7 @@ function Write-DomainResult {
                 Write-Host $registrarValue -ForegroundColor Cyan
             } else {
                 # On subsequent lines, we only print A, CNAME www, MX and Nameservers
-                Write-Host (" " * ($domainWidth + $rootDomainWidth + $statusWidth * 3 + $sslStatusWidth + $regStatusWidth)) -NoNewline
+                Write-Host (" " * (1 + $domainWidth + $rootDomainWidth + $statusWidth * 3 + $sslStatusWidth + $regStatusWidth)) -NoNewline
                 
                 # Handle A records
                 if ($i -lt $aRecords.Count) {
@@ -278,8 +301,8 @@ function Write-DomainResult {
         }
         
         # Add horizontal bar
-        Write-Host ("-" * $totalWidth) -ForegroundColor DarkGray
-        
+        Write-Host (" " + ("$([char]0x2500)" * $totalWidth)) -ForegroundColor DarkGray
+
         # HOSTING DETECTION LOGIC
         $ewsHostingFound = $false
         $hostingSummary = ""
@@ -307,81 +330,73 @@ function Write-DomainResult {
         
         # ENHANCED COMPACT SUMMARY SECTION WITH SSL AND REGISTRATION
         $summaryParts = @()
-        
+
         # SPF Summary
         if ($result.Has_Spf -eq "Yes") {
             if ($result.Spf_Content -match "ip4:\s*23\.235\.195\.246") {
-                $summaryParts += "SPF(EWS✓)"
+                $summaryParts += "SPF EWS"
             } else {
-                $summaryParts += "SPF(Other)"
+                $summaryParts += "SPF set"
             }
         }
-        
-        # DKIM Summary  
+
+        # DKIM Summary
         if ($result.Has_Dkim -eq "Yes") {
-            $keyInfo = if ($result.Dkim_KeyLength -gt 0) { "/$($result.Dkim_KeyLength)b" } else { "" }
-            $summaryParts += "DKIM($($result.Dkim_Selector)$keyInfo)"
+            $keyInfo = if ($result.Dkim_KeyLength -gt 0) { " $($result.Dkim_KeyLength)b" } else { "" }
+            $summaryParts += "DKIM $($result.Dkim_Selector)$keyInfo"
         }
-        
+
         # DMARC Summary
         if ($result.Has_Dmarc -eq "Yes") {
             $policy = if ($result.Dmarc_Content -match "p=([^;]+)") { $matches[1] } else { "?" }
-            $source = if ($result.Dmarc_Source -eq "root") { "*" } else { "" }
-            $summaryParts += "DMARC($policy$source)"
+            $source = if ($result.Dmarc_Source -eq "root") { " (root)" } else { "" }
+            $summaryParts += "DMARC $policy$source"
         }
-        
+
         # SSL Summary
         if ($result.Has_Ssl -eq "Yes") {
-            $sslSummary = "SSL("
             if ($result.Ssl_DaysUntilExpiry -lt 0) {
-                $sslSummary += "EXPIRED"
+                $sslSummary = "SSL EXPIRED"
             } elseif ($result.Ssl_DaysUntilExpiry -lt 30) {
-                $sslSummary += "$($result.Ssl_DaysUntilExpiry)d"
+                $sslSummary = "SSL $($result.Ssl_DaysUntilExpiry)d"
             } else {
-                $sslSummary += "OK"
+                $sslSummary = "SSL ok"
             }
-            
             if ($result.Ssl_ExpirationDate) {
-                $sslSummary += " exp:$($result.Ssl_ExpirationDate.ToString('MM/dd/yyyy'))"
+                $sslSummary += " (exp $($result.Ssl_ExpirationDate.ToString('MM/dd/yyyy')))"
             }
-            
-            $sslSummary += ")"
             $summaryParts += $sslSummary
         }
-        
+
         # Registration Summary
         if ($result.Reg_HasData) {
-            $regSummary = "REG("
             if ($result.Reg_DaysUntilExpiry -lt 0) {
-                $regSummary += "EXPIRED"
+                $regSummary = "REG EXPIRED"
             } elseif ($result.Reg_DaysUntilExpiry -lt 30) {
-                $regSummary += "CRITICAL $($result.Reg_DaysUntilExpiry)d"
+                $regSummary = "REG CRITICAL $($result.Reg_DaysUntilExpiry)d"
             } elseif ($result.Reg_DaysUntilExpiry -lt 90) {
-                $regSummary += "$($result.Reg_DaysUntilExpiry)d"
+                $regSummary = "REG $($result.Reg_DaysUntilExpiry)d"
             } else {
-                $regSummary += "OK"
+                $regSummary = "REG ok"
             }
-            
             if ($result.Reg_ExpirationDate) {
-                $regSummary += " exp:$($result.Reg_ExpirationDate.ToString('MM/dd/yyyy'))"
+                $regSummary += " (exp $($result.Reg_ExpirationDate.ToString('MM/dd/yyyy')))"
             }
-            
-            $regSummary += ")"
             $summaryParts += $regSummary
         }
-        
+
         # Web Hosting Summary
         if ($ewsHostingFound) {
-            $summaryParts += "HOST($hostingSummary)"
+            $summaryParts += "HOST $hostingSummary"
         }
-        
+
         if ($summaryParts.Count -gt 0) {
-            Write-Host "[$($result.Index)] " -ForegroundColor Yellow -NoNewline
-            Write-Host ($summaryParts -join " | ") -ForegroundColor Cyan
+            Write-Host " [$($result.Index)]  " -ForegroundColor Yellow -NoNewline
+            Write-Host ($summaryParts -join "  $([char]0x2022)  ") -ForegroundColor Cyan
         }
-        
+
         # Add horizontal bar and spacing
-        Write-Host ("-" * $totalWidth) -ForegroundColor DarkGray
+        Write-Host (" " + ("$([char]0x2500)" * $totalWidth)) -ForegroundColor DarkGray
         Write-Host ""  # Blank line between domains
         
     }
@@ -477,7 +492,7 @@ function Show-Details {
             
             foreach ($match in $matches) {
                 # Write text before the match
-                if ($match.Index - $lastIndex > 0) {
+                if (($match.Index - $lastIndex) -gt 0) {
                     Write-Host $content.Substring($lastIndex, $match.Index - $lastIndex) -ForegroundColor DarkGray -NoNewline
                 }
                 
@@ -550,7 +565,7 @@ function Show-Details {
         } else {
             # Truncate TXT content if it's too long
             $content = $domainResult.Dkim_Content
-            if ($content.Length > 80) {
+            if ($content.Length -gt 80) {
                 $content = $content.Substring(0, 77) + "..."
             }
             Write-Host ($domainResult.Dkim_Selector + "._domainkey " + $content + $keyInfo) -ForegroundColor DarkGray
@@ -918,4 +933,4 @@ function sd {
     Show-Details $Number
 }
 
-Export-ModuleMember -Function Update-Spinner, Set-CursorVisibility, Write-ColoredText, Write-TableHeaders, Start-Processing, Stop-Processing, Write-DomainResult, Show-Details, sd 
+Export-ModuleMember -Function Start-Progress, Step-Progress, Complete-Progress, Set-CursorVisibility, Write-ColoredText, Write-TableHeaders, Write-DomainResult, Show-Details, sd 

@@ -122,7 +122,7 @@ function global:Show-Details {
             
             foreach ($match in $matches) {
                 # Write text before the match
-                if ($match.Index - $lastIndex > 0) {
+                if (($match.Index - $lastIndex) -gt 0) {
                     Write-Host $content.Substring($lastIndex, $match.Index - $lastIndex) -ForegroundColor DarkGray -NoNewline
                 }
                 
@@ -170,6 +170,10 @@ function global:Show-Details {
             Write-Host "No - Missing terminator or invalid format" -ForegroundColor Yellow
         }
         Write-Host ""
+    } else {
+        Write-Host "SPF Record: " -ForegroundColor Green -NoNewline
+        Write-Host "None found" -ForegroundColor Gray
+        Write-Host ""
     }
 
     # Display DKIM record content if exists
@@ -185,7 +189,7 @@ function global:Show-Details {
         } else {
             # Truncate TXT content if it's too long
             $content = $domainResult.Dkim_Content
-            if ($content.Length > 80) {
+            if ($content.Length -gt 80) {
                 $content = $content.Substring(0, 77) + "..."
             }
             Write-Host $content -ForegroundColor DarkGray
@@ -232,8 +236,12 @@ function global:Show-Details {
             Write-Host "No - Missing required fields" -ForegroundColor Yellow
         }
         Write-Host ""
+    } else {
+        Write-Host "DKIM Record: " -ForegroundColor Green -NoNewline
+        Write-Host "None found" -ForegroundColor Gray
+        Write-Host ""
     }
-    
+
     # Display DMARC record content if exists
     if ($domainResult.Has_Dmarc -eq "Yes" -and $domainResult.Dmarc_Content) {
         Write-Host "DMARC Record:" -ForegroundColor Green
@@ -287,8 +295,12 @@ function global:Show-Details {
             Write-Host "No - Missing required policy" -ForegroundColor Yellow
         }
         Write-Host ""
+    } else {
+        Write-Host "DMARC Record: " -ForegroundColor Green -NoNewline
+        Write-Host "None found" -ForegroundColor Gray
+        Write-Host ""
     }
-    
+
     # Display A Records
     if ($domainResult.A_Records.Count -gt 0 -and $domainResult.A_Records[0] -ne "None") {
         Write-Host "A Records:" -ForegroundColor Green
@@ -380,8 +392,12 @@ function global:Show-Details {
                 Write-Host ""
             }
         }
+    } else {
+        Write-Host "A Records: " -ForegroundColor Green -NoNewline
+        Write-Host "None" -ForegroundColor Gray
+        Write-Host ""
     }
-    
+
     # Display CNAME www Record
     Write-Host "CNAME www:" -ForegroundColor Green
     
@@ -466,8 +482,12 @@ function global:Show-Details {
             Write-Host "No - Invalid MX format or missing hostname" -ForegroundColor Yellow
         }
         Write-Host ""
+    } else {
+        Write-Host "MX Records: " -ForegroundColor Green -NoNewline
+        Write-Host "(none found)" -ForegroundColor Gray
+        Write-Host ""
     }
-    
+
     # ========== SSL / DOMAIN / HOSTING SECTION ==========
     Write-Host "`n--- SSL / Domain / Hosting ---" -ForegroundColor Cyan
     

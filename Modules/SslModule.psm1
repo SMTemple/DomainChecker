@@ -3,7 +3,7 @@ function Get-SslCertificateInfo {
     param(
         [string]$Domain,
         [int]$Port = 443,
-        [int]$TimeoutMs = 10000
+        [int]$TimeoutMs = 5000
     )
     
     $result = @{
@@ -33,12 +33,22 @@ function Get-SslCertificateInfo {
             return $result
         }
         
+        # Bound a stalled TLS handshake: the SslStream reads/writes through the
+        # socket, which honors these timeouts and throws instead of hanging.
+        # (Done synchronously on purpose -- the cert-validation callback below is a
+        # PowerShell scriptblock and must run on this runspace thread, not a
+        # thread-pool continuation, so AuthenticateAsClientAsync is NOT usable here.)
+        $tcpClient.ReceiveTimeout = $TimeoutMs
+        $tcpClient.SendTimeout = $TimeoutMs
+
         # Create SSL stream
         $sslStream = New-Object System.Net.Security.SslStream($tcpClient.GetStream(), $false, {$true})
-        
+        $sslStream.ReadTimeout = $TimeoutMs
+        $sslStream.WriteTimeout = $TimeoutMs
+
         # Authenticate as client
         $sslStream.AuthenticateAsClient($Domain)
-        
+
         # Get certificate
         $cert = $sslStream.RemoteCertificate
         

@@ -9,45 +9,53 @@ Import-Module (Join-Path $PSScriptRoot "DisplayModule.psm1") -Force
 # Ensure the Whois module is imported
 Import-Module Whois -ErrorAction SilentlyContinue
 
+# Number of progress steps reported per domain (keep in sync with the Step-Progress calls below)
+$script:PhasesPerDomain = 8
+
 function Test-Domain {
     param(
         [string[]]$Domains
     )
-    
+
     $results = @()
     $domainCounter = 0
-    
-    # Start processing display
-    Start-Processing
-    
+
+    # Start the progress bar (total steps = domains x phases-per-domain)
+    Start-Progress -Total ($Domains.Count * $script:PhasesPerDomain)
+
     foreach ($Domain in $Domains) {
-        Update-Spinner
-        
         $Domain = $Domain.Trim()
         $RootDomain = Get-RootDomain -Domain $Domain
         $domainCounter++
-        
+
+        Step-Progress -Domain $Domain -Phase "resolve"
+
         # Get MX records first for intelligent selector prediction
         $mxRecords = Get-CachedDnsRecord -Domain $Domain -RecordType "MX"
         $mxSource = "subdomain"
-        
+
         # If no MX records found and this is a subdomain, try the root domain
         if ((-not $mxRecords -or $mxRecords.Count -eq 0) -and $Domain -ne $RootDomain) {
             $mxRecords = Get-CachedDnsRecord -Domain $RootDomain -RecordType "MX"
             $mxSource = "root"
         }
-        
+
         # Get predicted selectors based on MX records
         $predictedSelectors = Get-PredictedSelectors -MxRecords $mxRecords
-        
-        # Try automatic discovery of selectors
-        $discoveredSelectors = Find-DkimSelectors -Domain $Domain -GetDnsRecord ${function:Get-CachedDnsRecord}
-        
-        # Combine all selectors (standard list + predicted + discovered)
-        $allSelectors = Get-DkimSelectors
-        $combinedSelectors = ($allSelectors + $predictedSelectors + $discoveredSelectors) | Select-Object -Unique
-        
-        # Improved DKIM check using the enhanced function
+
+        # ============================================================
+        # DKIM — parallel selector scan
+        #
+        # The old implementation probed ~41 selectors sequentially
+        # (one blocking DNS query each), then repeated the whole list
+        # against the root domain. On a domain with no DKIM that was
+        # ~16s of dead time. We now do a cheap PRESENCE scan of every
+        # candidate selector in parallel, then run the authoritative
+        # Test-DkimRecord parser (full key-type / length / structure /
+        # TTL extraction) only on the selectors that actually responded,
+        # in the original priority order. Detection results are
+        # unchanged; only the wall-clock cost is.
+        # ============================================================
         $dkimValid = $false
         $dkimType = $null
         $dkimContent = $null
@@ -56,48 +64,78 @@ function Test-Domain {
         $dkimKeyLength = 0
         $dkimStructureValid = $false
         $dkimTtl = $null
-        
-        # Try domain first, then root domain for DKIM
-        foreach ($Selector in $combinedSelectors) {
-            Update-Spinner
-            $dkimResult = Test-DkimRecord -Domain $Domain -Selector $Selector -GetDnsRecord ${function:Get-CachedDnsRecord}
-            if ($dkimResult.Valid) {
-                $dkimValid = $true
-                $dkimType = $dkimResult.Type
-                $dkimContent = $dkimResult.Content
-                $dkimSelector = $dkimResult.Selector
-                $dkimKeyType = $dkimResult.KeyType
-                $dkimKeyLength = $dkimResult.KeyLength
-                $dkimStructureValid = $dkimResult.StructureValid
-                $dkimTtl = $dkimResult.Ttl
-                break
+        $dkimFoundDomain = $Domain   # domain the DKIM key was actually found on (may be the root)
+
+        # Candidate list (priority order): standard list, then MX-predicted,
+        # then the common discovery words. Superset of the previous logic.
+        $allSelectors = Get-DkimSelectors
+        $commonWords  = @('mail', 'email', 'dkim', 'key', 'selector', 'domainkey')
+        $orderedSelectors = ($allSelectors + $predictedSelectors + $commonWords) | Select-Object -Unique
+
+        # Probe the exact domain first, then fall back to the root domain
+        $scanTargets = @($Domain)
+        if ($Domain -ne $RootDomain) { $scanTargets += $RootDomain }
+
+        Step-Progress -Domain $Domain -Phase "dkim"
+
+        foreach ($scanDomain in $scanTargets) {
+            if ($dkimValid) { break }
+
+            # --- parallel presence scan (built-in Resolve-DnsName only; no module import per runspace) ---
+            $hits = $orderedSelectors | ForEach-Object -ThrottleLimit 16 -Parallel {
+                $sel = $_
+                $name = "$sel._domainkey.$using:scanDomain"
+                $found = $false
+
+                $txt = Resolve-DnsName -Name $name -Type TXT -ErrorAction SilentlyContinue
+                foreach ($t in $txt) {
+                    if ($t.Strings) {
+                        $c = ($t.Strings -join ' ')
+                        # Lenient on purpose: anything that could be a DKIM record
+                        # (has a public key or the version tag). The real parser decides validity.
+                        if ($c -match 'p=' -or $c -match 'v=DKIM1') { $found = $true; break }
+                    }
+                }
+                if (-not $found) {
+                    $cn = Resolve-DnsName -Name $name -Type CNAME -ErrorAction SilentlyContinue
+                    foreach ($c in $cn) {
+                        if ($c.PSObject.Properties.Match('NameHost').Count -gt 0 -and ![string]::IsNullOrWhiteSpace($c.NameHost)) {
+                            $found = $true; break
+                        }
+                    }
+                }
+                if ($found) { $sel }
             }
-        }
-        
-        # If no DKIM on domain, try root domain (if different)
-        if (-not $dkimValid -and $Domain -ne $RootDomain) {
-            foreach ($Selector in $combinedSelectors) {
-                Update-Spinner
-                $dkimResult = Test-DkimRecord -Domain $RootDomain -Selector $Selector -GetDnsRecord ${function:Get-CachedDnsRecord}
-                if ($dkimResult.Valid) {
-                    $dkimValid = $true
-                    $dkimType = $dkimResult.Type
-                    $dkimContent = $dkimResult.Content
-                    $dkimSelector = $dkimResult.Selector
-                    $dkimKeyType = $dkimResult.KeyType 
-                    $dkimKeyLength = $dkimResult.KeyLength
-                    $dkimStructureValid = $dkimResult.StructureValid
-                    $dkimTtl = $dkimResult.Ttl
-                    break
+
+            if ($hits) {
+                $hitSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                foreach ($h in $hits) { [void]$hitSet.Add($h) }
+
+                # Validate hits in the original priority order; take the first that the real parser accepts.
+                foreach ($sel in $orderedSelectors) {
+                    if (-not $hitSet.Contains($sel)) { continue }
+                    $dkimResult = Test-DkimRecord -Domain $scanDomain -Selector $sel -GetDnsRecord ${function:Get-CachedDnsRecord}
+                    if ($dkimResult.Valid) {
+                        $dkimValid = $true
+                        $dkimType = $dkimResult.Type
+                        $dkimContent = $dkimResult.Content
+                        $dkimSelector = $dkimResult.Selector
+                        $dkimKeyType = $dkimResult.KeyType
+                        $dkimKeyLength = $dkimResult.KeyLength
+                        $dkimStructureValid = $dkimResult.StructureValid
+                        $dkimTtl = $dkimResult.Ttl
+                        $dkimFoundDomain = $scanDomain
+                        break
+                    }
                 }
             }
         }
 
-        Update-Spinner
+        Step-Progress -Domain $Domain -Phase "spf"
         # Check for SPF at the exact domain level
         $spfRecord = Get-CachedDnsRecord -Domain $Domain -RecordType "TXT" | Where-Object {$_.Strings -like "v=spf1*"} | Select-Object -First 1
         $spfContent = if ($spfRecord) { $spfRecord.Strings -join " " } else { $null }
-        
+
         # Validate SPF structure
         $spfStructureValid = $false
         if ($spfContent) {
@@ -106,13 +144,13 @@ function Test-Domain {
             $hasTerminator = $spfContent -match "(~all|all|-all|\+all|\?all)$"
             $spfStructureValid = $hasVersion -and $hasTerminator
         }
-        
-        Update-Spinner
+
+        Step-Progress -Domain $Domain -Phase "dmarc"
         # Try DMARC at the exact domain level first
         $dmarcRecord = Get-CachedDnsRecord -Domain "_dmarc.$Domain" -RecordType "TXT" | Where-Object {$_.Strings -like "v=dmarc1*"} | Select-Object -First 1
         $dmarcContent = if ($dmarcRecord) { $dmarcRecord.Strings -join " " } else { $null }
         $dmarcSource = "subdomain"
-        
+
         # If DMARC not found and this is a subdomain, also check the root domain
         # (This is how DMARC actually works - it falls back to parent domain)
         if (-not $dmarcRecord -and $Domain -ne $RootDomain) {
@@ -122,7 +160,7 @@ function Test-Domain {
                 $dmarcSource = "root"
             }
         }
-        
+
         # Validate DMARC structure
         $dmarcStructureValid = $false
         if ($dmarcContent) {
@@ -131,23 +169,23 @@ function Test-Domain {
             $hasPolicy = $dmarcContent -match "p=(none|quarantine|reject)"
             $dmarcStructureValid = $hasVersion -and $hasPolicy
         }
-        
-        Update-Spinner
+
+        Step-Progress -Domain $Domain -Phase "ssl"
         # Check SSL Certificate
         $sslInfo = Get-SslCertificateInfo -Domain $Domain
-        
+
         # Format MX records
         $mxRecordStrings = if ($mxRecords) {
             $prefix = if ($mxSource -eq "root" -and $Domain -ne $RootDomain) { "[from root] " } else { "" }
             # Filter out invalid MX records that have no NameExchange value
-            $validMxRecords = $mxRecords | Where-Object { 
-                $_.PSObject.Properties.Match("NameExchange").Count -gt 0 -and 
+            $validMxRecords = $mxRecords | Where-Object {
+                $_.PSObject.Properties.Match("NameExchange").Count -gt 0 -and
                 ![string]::IsNullOrWhiteSpace($_.NameExchange)
             }
-            
+
             if ($validMxRecords.Count -gt 0) {
-                $validMxRecords | Sort-Object -Property Preference | ForEach-Object { 
-                    "$prefix($($_.Preference)) $($_.NameExchange)" 
+                $validMxRecords | Sort-Object -Property Preference | ForEach-Object {
+                    "$prefix($($_.Preference)) $($_.NameExchange)"
                 }
             } else {
                 @("(none found)")
@@ -155,7 +193,7 @@ function Test-Domain {
         } else {
             @("(none found)")
         }
-        
+
         # Validate MX records
         $mxRecordStructureValid = $false
         if ($mxRecordStrings -and $mxRecordStrings[0] -ne "(none found)") {
@@ -170,7 +208,7 @@ function Test-Domain {
             }
             $mxRecordStructureValid = $hasValidMX
         }
-        
+
         # Initialize registration info variables
         $registrationInfo = @{
             ExpirationDate = $null
@@ -178,12 +216,12 @@ function Test-Domain {
             RegistrationDate = $null
             HasRegistrationData = $false
         }
-        
+
+        Step-Progress -Domain $Domain -Phase "whois"
         try {
-            Update-Spinner
             # Use enhanced WHOIS/RDAP lookup (tries RDAP first, falls back to WHOIS)
             $domainData = Get-EnhancedWhoisData -Domain $RootDomain
-            
+
             # Extract registration information from RDAP/WHOIS
             if ($domainData.ExpirationDate) {
                 $registrationInfo.ExpirationDate = $domainData.ExpirationDate
@@ -192,11 +230,11 @@ function Test-Domain {
                 $timespan = $registrationInfo.ExpirationDate - (Get-Date)
                 $registrationInfo.DaysUntilExpiry = [math]::Floor($timespan.TotalDays)
             }
-            
+
             if ($domainData.RegistrationDate) {
                 $registrationInfo.RegistrationDate = $domainData.RegistrationDate
             }
-        
+
             # Try to get nameservers from RDAP/WHOIS first
             $nsRecordStrings = if ($domainData.NameServers -and $domainData.NameServers.Count -gt 0) {
                 $domainData.NameServers
@@ -213,7 +251,7 @@ function Test-Domain {
                     @("None")
                 }
             }
-        
+
             # Try to get registrar from RDAP/WHOIS
             $registrar = if ($domainData.Registrar) {
                 $domainData.Registrar
@@ -254,8 +292,8 @@ function Test-Domain {
             }
             $registrar = "Unknown"
         }
-        
-        Update-Spinner
+
+        Step-Progress -Domain $Domain -Phase "records"
         # Resolve A records for the specific subdomain
         $aRecords = Get-CachedDnsRecord -Domain $Domain -RecordType "A"
         $aRecordStrings = if ($aRecords) {
@@ -263,7 +301,7 @@ function Test-Domain {
         } else {
             @("None")
         }
-        
+
         # Validate A records
         $aRecordStructureValid = $false
         if ($aRecordStrings -and $aRecordStrings[0] -ne "None") {
@@ -277,8 +315,7 @@ function Test-Domain {
             }
             $aRecordStructureValid = $hasValidIP
         }
-        
-        Update-Spinner
+
         # Check for CNAME www record
         $cnameWwwTarget = $null
         $cnameWwwTtl = $null
@@ -295,13 +332,13 @@ function Test-Domain {
             # No CNAME record found or error occurred
             $cnameWwwTarget = $null
         }
-        
+
         # Capture TTL information (cached)
         $aTtl = if ($aRecords -and $aRecords[0] -and $aRecords[0].PSObject.Properties['TTL']) { $aRecords[0].TTL } else { $null }
         $mxTtl = if ($mxRecords -and $mxRecords[0] -and $mxRecords[0].PSObject.Properties['TTL']) { $mxRecords[0].TTL } else { $null }
         $spfTtl = if ($spfRecord -and $spfRecord.PSObject.Properties['TTL']) { $spfRecord.TTL } else { $null }
         $dmarcTtl = if ($dmarcRecord -and $dmarcRecord.PSObject.Properties['TTL']) { $dmarcRecord.TTL } else { $null }
-        
+
         # Get authoritative TTL (query authoritative nameserver directly)
         $authSpfTtl = $null
         $authDmarcTtl = $null
@@ -309,74 +346,76 @@ function Test-Domain {
         $authMxTtl = $null
         $authDkimTtl = $null
         $authCnameWwwTtl = $null
-        
+
+        Step-Progress -Domain $Domain -Phase "auth-ttl"
         # Get the first authoritative nameserver
         if ($nsRecordStrings -and $nsRecordStrings.Count -gt 0 -and $nsRecordStrings[0] -ne "None") {
             $authNS = $nsRecordStrings[0]
-            
+
             try {
-                # Query authoritative NS for A record
-                $authAResult = Resolve-DnsName -Name $Domain -Type A -Server $authNS -ErrorAction SilentlyContinue
-                if ($authAResult -and $authAResult[0].PSObject.Properties['TTL']) {
-                    $authATtl = $authAResult[0].TTL
-                }
-                
-                # Query authoritative NS for CNAME www record
+                # Build the list of authoritative queries to run, then run them in parallel.
+                # (Previously these 5-6 queries ran sequentially, ~0.4-0.8s each.)
+                $authJobs = [System.Collections.ArrayList]@()
+                [void]$authJobs.Add(@{ Key = 'A';     Name = $Domain;          Type = 'A' })
+                [void]$authJobs.Add(@{ Key = 'MX';    Name = $Domain;          Type = 'MX' })
+                [void]$authJobs.Add(@{ Key = 'SPF';   Name = $Domain;          Type = 'TXT' })
+                [void]$authJobs.Add(@{ Key = 'DMARC'; Name = "_dmarc.$Domain";  Type = 'TXT' })
                 if ($cnameWwwTarget) {
-                    $authCnameResult = Resolve-DnsName -Name $wwwDomain -Type CNAME -Server $authNS -ErrorAction SilentlyContinue
-                    if ($authCnameResult -and $authCnameResult[0].PSObject.Properties['TTL']) {
-                        $authCnameWwwTtl = $authCnameResult[0].TTL
-                    }
+                    [void]$authJobs.Add(@{ Key = 'CNAME'; Name = $wwwDomain;    Type = 'CNAME' })
                 }
-                
-                # Query authoritative NS for MX record
-                $authMxResult = Resolve-DnsName -Name $Domain -Type MX -Server $authNS -ErrorAction SilentlyContinue
-                if ($authMxResult -and $authMxResult[0].PSObject.Properties['TTL']) {
-                    $authMxTtl = $authMxResult[0].TTL
-                }
-                
-                # Query authoritative NS for SPF (TXT) record
-                $authSpfResults = Resolve-DnsName -Name $Domain -Type TXT -Server $authNS -ErrorAction SilentlyContinue
-                foreach ($authSpfResult in $authSpfResults) {
-                    if ($authSpfResult.Type -eq "TXT" -and $authSpfResult.Strings) {
-                        $txtContent = $authSpfResult.Strings -join ""
-                        if ($txtContent -like "v=spf1*") {
-                            if ($authSpfResult.PSObject.Properties['TTL']) {
-                                $authSpfTtl = $authSpfResult.TTL
-                            }
-                            break
-                        }
-                    }
-                }
-                
-                # Query authoritative NS for DMARC record
-                $authDmarcResults = Resolve-DnsName -Name "_dmarc.$Domain" -Type TXT -Server $authNS -ErrorAction SilentlyContinue
-                foreach ($authDmarcResult in $authDmarcResults) {
-                    if ($authDmarcResult.Type -eq "TXT" -and $authDmarcResult.Strings) {
-                        $txtContent = $authDmarcResult.Strings -join ""
-                        if ($txtContent -like "v=DMARC1*" -or $txtContent -like "v=dmarc1*") {
-                            if ($authDmarcResult.PSObject.Properties['TTL']) {
-                                $authDmarcTtl = $authDmarcResult.TTL
-                            }
-                            break
-                        }
-                    }
-                }
-                
-                # Query authoritative NS for DKIM record (if we found one)
                 if ($dkimValid -and $dkimSelector) {
-                    $authDkimResults = Resolve-DnsName -Name "$dkimSelector._domainkey.$Domain" -Type TXT -Server $authNS -ErrorAction SilentlyContinue
-                    foreach ($authDkimResult in $authDkimResults) {
-                        if ($authDkimResult.Type -eq "TXT" -and $authDkimResult.Strings) {
-                            $txtContent = $authDkimResult.Strings -join ""
-                            # Check for DKIM records - v=DKIM1 is optional per RFC 6376
-                            $hasPublicKey = $txtContent -match "p="
-                            $hasKeyTypeTag = $txtContent -match "k="
-                            if (($txtContent -like "v=DKIM1*") -or ($hasPublicKey -and $hasKeyTypeTag)) {
-                                if ($authDkimResult.PSObject.Properties['TTL']) {
-                                    $authDkimTtl = $authDkimResult.TTL
+                    [void]$authJobs.Add(@{ Key = 'DKIM'; Name = "$dkimSelector._domainkey.$dkimFoundDomain"; Type = 'TXT' })
+                }
+
+                $authOut = $authJobs | ForEach-Object -ThrottleLimit 8 -Parallel {
+                    $j = $_
+                    $res = Resolve-DnsName -Name $j.Name -Type $j.Type -Server $using:authNS -ErrorAction SilentlyContinue
+                    [pscustomobject]@{ Key = $j.Key; Records = $res }
+                }
+
+                foreach ($o in $authOut) {
+                    switch ($o.Key) {
+                        'A' {
+                            if ($o.Records -and $o.Records[0].PSObject.Properties['TTL']) { $authATtl = $o.Records[0].TTL }
+                        }
+                        'MX' {
+                            if ($o.Records -and $o.Records[0].PSObject.Properties['TTL']) { $authMxTtl = $o.Records[0].TTL }
+                        }
+                        'CNAME' {
+                            if ($o.Records -and $o.Records[0].PSObject.Properties['TTL']) { $authCnameWwwTtl = $o.Records[0].TTL }
+                        }
+                        'SPF' {
+                            foreach ($r in $o.Records) {
+                                if ($r.Type -eq "TXT" -and $r.Strings) {
+                                    if ((($r.Strings -join "")) -like "v=spf1*") {
+                                        if ($r.PSObject.Properties['TTL']) { $authSpfTtl = $r.TTL }
+                                        break
+                                    }
                                 }
-                                break
+                            }
+                        }
+                        'DMARC' {
+                            foreach ($r in $o.Records) {
+                                if ($r.Type -eq "TXT" -and $r.Strings) {
+                                    $txtContent = $r.Strings -join ""
+                                    if ($txtContent -like "v=DMARC1*" -or $txtContent -like "v=dmarc1*") {
+                                        if ($r.PSObject.Properties['TTL']) { $authDmarcTtl = $r.TTL }
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        'DKIM' {
+                            foreach ($r in $o.Records) {
+                                if ($r.Type -eq "TXT" -and $r.Strings) {
+                                    $txtContent = $r.Strings -join ""
+                                    $hasPublicKey = $txtContent -match "p="
+                                    $hasKeyTypeTag = $txtContent -match "k="
+                                    if (($txtContent -like "v=DKIM1*") -or ($hasPublicKey -and $hasKeyTypeTag)) {
+                                        if ($r.PSObject.Properties['TTL']) { $authDkimTtl = $r.TTL }
+                                        break
+                                    }
+                                }
                             }
                         }
                     }
@@ -437,10 +476,10 @@ function Test-Domain {
             Registrar        = $registrar
         }
     }
-    
-    # Stop processing display
-    Stop-Processing
-    
+
+    # Stop the progress bar
+    Complete-Progress
+
     # Calculate column widths
     $domainWidth = [Math]::Max(($results.Domain | Measure-Object -Property Length -Maximum).Maximum, "Domain".Length)
     $rootDomainWidth = [Math]::Max(($results.RootDomain | Measure-Object -Property Length -Maximum).Maximum, "Root Domain".Length)
@@ -448,13 +487,13 @@ function Test-Domain {
     $sslStatusWidth = [Math]::Max(4, "SSL".Length)  # 4 for "Yes"/"No"
     $regStatusWidth = [Math]::Max(4, "REG".Length)  # 4 for registration status
     $aRecordWidth = [Math]::Max(($results.A_Records | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum, "A Records".Length)
-    
+
     # Calculate CNAME www width
-    $maxCnameWwwLength = ($results | ForEach-Object { 
+    $maxCnameWwwLength = ($results | ForEach-Object {
         if ($_.Cname_WwwTarget) { $_.Cname_WwwTarget.Length } else { 0 }
     } | Measure-Object -Maximum).Maximum
     $cnameWwwWidth = [Math]::Max($maxCnameWwwLength, "CNAME www".Length)
-    
+
     $mxRecordWidth = [Math]::Max(($results.MX_Records | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum, "MX Records".Length)
     $nsRecordWidth = [Math]::Max(($results.NS_Records | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum, "Nameservers".Length)
     $registrarWidth = [Math]::Max(($results.Registrar | Measure-Object -Property Length -Maximum).Maximum, "Registrar".Length)
@@ -481,8 +520,8 @@ function Test-Domain {
 
     # Make the results available globally for the Show-Details function
     $global:DomainResults = $results
-    
+
     return $results
 }
 
-Export-ModuleMember -Function Test-Domain 
+Export-ModuleMember -Function Test-Domain

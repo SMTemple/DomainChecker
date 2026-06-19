@@ -12,10 +12,29 @@ $script:DKIMSelectors = @(
     'salesforce', 'sparkpost', 'sendinblue', 'hubspot', 'gmail', 'yandex', 'yahoo', 'office365',
     
     # Date-based selectors (used by some providers)
-    '20230101', '20220101', '20210101', 
-    
+    '20230101', '20220101', '20210101',
+
     # Additional numbered selectors
-    's1', 's2', 'dkim1', 'dkim2', 's2048'
+    's1', 's2', 'dkim1', 'dkim2', 's2048',
+
+    # --- Provider-documented selectors (added 2026-06-19, verified against provider/ESP docs) ---
+    'hs1', 'hs2',                                  # HubSpot
+    'km1', 'km2', 'km3', 'km4',                    # Klaviyo (marketing domains)
+    'kl1', 'kl2',                                  # Klaviyo (legacy)
+    'kt1', 'kt2',                                  # Klaviyo (transactional)
+    'ks1', 'ks2',                                  # Klaviyo (service domain)
+    'k3',                                          # Mailchimp (3rd selector; k1/k2 already listed)
+    'fm1', 'fm2', 'fm3',                           # Fastmail
+    'zendesk1', 'zendesk2',                        # Zendesk
+    'brevo1', 'brevo2',                            # Brevo (ex-Sendinblue)
+    'mailjet',                                     # Mailjet
+    'cm',                                          # Campaign Monitor
+    'acdkim1',                                     # ActiveCampaign
+    'freshdesk',                                   # Freshdesk / Freshworks
+    'cka',                                         # ConvertKit / Kit
+    'drp',                                         # Drip (when s1/s2 conflict)
+    'smtpapi',                                     # SendGrid (legacy)
+    'google2'                                      # Google Workspace (key-rotation secondary)
 )
 
 # Intelligent selector prediction based on MX records
