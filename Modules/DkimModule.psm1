@@ -34,7 +34,10 @@ $script:DKIMSelectors = @(
     'cka',                                         # ConvertKit / Kit
     'drp',                                         # Drip (when s1/s2 conflict)
     'smtpapi',                                     # SendGrid (legacy)
-    'google2'                                      # Google Workspace (key-rotation secondary)
+    'google2',                                     # Google Workspace (key-rotation secondary)
+
+    # --- Relay/tracking signers (added 2026-08-26) ---
+    'mailtrack'                                    # Mailtrack / Mailsuite (signs via smtp.gmail.com)
 )
 
 # Intelligent selector prediction based on MX records
